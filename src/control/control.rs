@@ -1,5 +1,7 @@
 use std::fmt;
 
+use bit_vec::BitVec;
+
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ControlLine {
@@ -27,8 +29,6 @@ pub enum ControlLine {
     SU,
     /// Load data into Register B.
     BI,
-    /// Output data from Register B.
-    BO,
     /// Load data into Output Register.
     OI,
     /// Increment Program Counter.
@@ -56,7 +56,6 @@ impl fmt::Display for ControlLine {
             ControlLine::EO => "EO",
             ControlLine::SU => "SU",
             ControlLine::BI => "BI",
-            ControlLine::BO => "BO",
             ControlLine::OI => "OI",
             ControlLine::CE => "CE",
             ControlLine::CO => "CO",
@@ -65,4 +64,47 @@ impl fmt::Display for ControlLine {
         };
         write!(f, "{}", s)
     }
+}
+
+/// Control lines driven by the microcode, in control-word bit order:
+/// bit 0 is `HLT`, bit 15 is `FI`. `CLK` is not part of the control word.
+pub const MICROCODE_LINES: [ControlLine; 16] = [
+    ControlLine::HLT,
+    ControlLine::MI,
+    ControlLine::RI,
+    ControlLine::RO,
+    ControlLine::IO,
+    ControlLine::II,
+    ControlLine::AI,
+    ControlLine::AO,
+    ControlLine::EO,
+    ControlLine::SU,
+    ControlLine::BI,
+    ControlLine::OI,
+    ControlLine::CE,
+    ControlLine::CO,
+    ControlLine::J,
+    ControlLine::FI,
+];
+
+impl ControlLine {
+    /// Bit index of this line in a microcode control word, if it has one.
+    pub fn bit(&self) -> Option<usize> {
+        MICROCODE_LINES.iter().position(|l| l == self)
+    }
+}
+
+/// Control word (as stored in the microcode ROM) asserting `lines`.
+pub fn encode_control_word(lines: &[ControlLine]) -> u64 {
+    lines.iter().filter_map(|l| l.bit()).fold(0, |word, bit| word | 1 << bit)
+}
+
+/// Control lines asserted by a control word read from the microcode ROM.
+pub fn decode_control_word(word: &BitVec) -> Vec<ControlLine> {
+    MICROCODE_LINES
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| word.get(*bit).unwrap_or(false))
+        .map(|(_, line)| line.clone())
+        .collect()
 }

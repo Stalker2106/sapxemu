@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use bit_vec::BitVec;
 
-use crate::{bus::{Bus, BusSelector}, clock::ClockDriven, control::control::ControlLine, link::Link};
+use crate::{components::bus::{Bus, BusSelector}, clock::ClockDriven, control::control::ControlLine, link::Link};
 
 // RORegister
 pub struct RORegister {
@@ -32,7 +32,7 @@ impl RORegister {
 }
 
 impl ClockDriven for RORegister {
-    fn on_clock_high(&mut self) {
+    fn latch(&mut self) {
         if self.control_links[&self.regin_ctrl].borrow().get_state() {
             self.data = self.bus.borrow().read_part(self.data.len(), self.bus_selector);
         }
@@ -69,12 +69,15 @@ impl RWRegister {
 }
 
 impl ClockDriven for RWRegister {
-    fn on_clock_high(&mut self) {
-        if self.control_links[&self.regin_ctrl].borrow().get_state() {
-            self.data = self.bus.borrow().read_part(self.data.len(), self.bus_selector);
-        }
+    fn drive_bus(&mut self) {
         if self.control_links[&self.regout_ctrl].borrow().get_state() {
             self.bus.borrow_mut().write(&self.data);
+        }
+    }
+
+    fn latch(&mut self) {
+        if self.control_links[&self.regin_ctrl].borrow().get_state() {
+            self.data = self.bus.borrow().read_part(self.data.len(), self.bus_selector);
         }
     }
 }

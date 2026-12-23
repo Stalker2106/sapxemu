@@ -1,401 +1,337 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+//! Reusable drawing helpers for the emulator UI: styled blocks, LED rows,
+//! control-line badges, bus connectors and a few small composite widgets.
 
-use ratatui::{buffer::Buffer, layout::{Alignment, Constraint, Direction, Layout, Rect}, style::{Color, Style}, symbols::border, text::{Line, Span, Text}, widgets::{Block, Paragraph, Widget, Wrap}, Frame};
+use bit_vec::BitVec;
+use ratatui::{
+    layout::{Alignment, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Paragraph},
+    Frame,
+};
 
-use crate::{alu::ALU, bitvecutils::{bitvec_to_usize, BinaryDisplay}, bus::Bus, clock::Clock, config::{OPCODE_SIZE, WORD_SIZE}, control::{control::ControlLine, controller::Controller}, link::Link, memory::{memory::RAM, register::{RORegister, RWRegister}}, pc::ProgramCounter};
+use crate::{bitvecutils::BinaryDisplay, control::control::ControlLine};
 
-impl Widget for &ProgramCounter {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" Program Counter ");
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
 
-        let bindata = self.address.to_bin_string();
-        let decdata = bitvec_to_usize(&self.address);
-        let mut widgetlines = Vec::new();
-        widgetlines.push(Line::from(vec![Span::styled(format!("0x{:X} | {} | {}", decdata, bindata.clone(), decdata), Style::default().fg(Color::Yellow))]));
-        widgetlines.push(Line::from(vec![Span::styled(bindata.replace('0', "◯").replace('1', "●"), Style::default().fg(Color::Yellow))]));
+/// A component latching a value from the bus (xI lines, J).
+pub const C_LOAD: Color = Color::LightGreen;
+/// A component driving the bus (xO lines).
+pub const C_DRIVE: Color = Color::Yellow;
+/// Any other control (CE, SU, HLT, CLK, ...).
+pub const C_MISC: Color = Color::LightCyan;
+/// Idle borders, wires and labels.
+pub const C_IDLE: Color = Color::DarkGray;
+/// Lit LED.
+pub const C_LED_ON: Color = Color::LightRed;
+/// Instruction fetch phase.
+pub const C_FETCH: Color = Color::LightBlue;
+/// Instruction execute phase.
+pub const C_EXEC: Color = Color::LightMagenta;
+/// Hex values.
+pub const C_HEX: Color = Color::Cyan;
 
-        Paragraph::new(widgetlines)
-            .centered()
-            .block(block)
-            .render(area, buf);
+/// Colour-blind-safe palette (Okabe–Ito, as xterm-256 colours readable on a
+/// dark background), ordered so neighbouring entries contrast in lightness
+/// as well as hue.
+const LINE_PALETTE: [Color; 7] = [
+    Color::Indexed(214), // orange
+    Color::Indexed(74),  // sky blue
+    Color::Indexed(166), // vermillion
+    Color::Indexed(36),  // bluish green
+    Color::Indexed(175), // reddish purple
+    Color::Indexed(227), // yellow
+    Color::Indexed(32),  // blue
+];
+
+/// Each microcode control line gets its own colour, cycling through
+/// [`LINE_PALETTE`] by bit position so adjacent bits never share one.
+pub fn line_color(line: &ControlLine) -> Color {
+    line.bit().map_or(C_IDLE, |b| LINE_PALETTE[b % LINE_PALETTE.len()])
+}
+
+/// What a component (or a control line) is currently doing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    Load,
+    Drive,
+    Misc,
+}
+
+impl Activity {
+    pub fn color(self) -> Color {
+        match self {
+            Activity::Idle => C_IDLE,
+            Activity::Load => C_LOAD,
+            Activity::Drive => C_DRIVE,
+            Activity::Misc => C_MISC,
+        }
     }
 }
 
-impl Widget for &RORegister {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(format!(" {} ", self.name));
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-            let bindata = self.data.to_bin_string();
-            let decdata = bitvec_to_usize(&self.data);
-            let mut widgetlines = Vec::new();
-            widgetlines.push(Line::from(vec![Span::styled(format!("0x{:X} | {} | {}", decdata, bindata.clone(), decdata), Style::default().fg(Color::Yellow))]));
-            widgetlines.push(Line::from(vec![Span::styled(bindata.replace('0', "◯").replace('1', "●"), Style::default().fg(Color::Yellow))]));
-    
-
-        Paragraph::new(widgetlines)
-            .centered()
-            .block(block)
-            .render(area, buf);
+/// The kind of action a control line triggers when asserted.
+pub fn line_kind(line: &ControlLine) -> Activity {
+    use ControlLine::*;
+    match line {
+        MI | RI | II | AI | BI | OI | J | FI => Activity::Load,
+        RO | IO | AO | EO | CO => Activity::Drive,
+        CLK | HLT | SU | CE => Activity::Misc,
     }
 }
 
-impl Widget for &RWRegister {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(format!(" {} ", self.name));
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-        let bindata = self.data.to_bin_string();
-        let decdata = bitvec_to_usize(&self.data);
-        let mut widgetlines = Vec::new();
-        widgetlines.push(Line::from(vec![Span::styled(format!("0x{:X} | {} | {}", decdata, bindata.clone(), decdata), Style::default().fg(Color::Yellow))]));
-        widgetlines.push(Line::from(vec![Span::styled(bindata.replace('0', "◯").replace('1', "●"), Style::default().fg(Color::Yellow))]));
-
-        Paragraph::new(widgetlines)
-            .centered()
-            .block(block)
-            .render(area, buf);
+/// Short name of the component a control line belongs to.
+pub fn line_owner(line: &ControlLine) -> &'static str {
+    use ControlLine::*;
+    match line {
+        MI => "MAR",
+        RI | RO => "RAM",
+        II | IO => "IR",
+        AI | AO => "A",
+        EO | SU => "ALU",
+        BI => "B",
+        OI => "OUT",
+        CE | CO | J => "PC",
+        FI => "FLAGS",
+        CLK => "CLK",
+        HLT => "CTRL",
     }
 }
 
-impl Widget for &ALU {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" ALU ");
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
+/// Control lines in display order, grouped by the component they drive.
+pub const CONTROL_GROUPS: &[&[ControlLine]] = &[
+    &[ControlLine::CLK, ControlLine::HLT],
+    &[ControlLine::MI],
+    &[ControlLine::RI, ControlLine::RO],
+    &[ControlLine::II, ControlLine::IO],
+    &[ControlLine::AI, ControlLine::AO],
+    &[ControlLine::EO, ControlLine::SU],
+    &[ControlLine::BI],
+    &[ControlLine::OI],
+    &[ControlLine::CE, ControlLine::CO, ControlLine::J],
+    &[ControlLine::FI],
+];
 
-        let body_text = Text::from(vec![Line::from(vec![
-            Span::raw(""), // Plain text span
-        ])]);
+// ---------------------------------------------------------------------------
+// Primitive helpers
+// ---------------------------------------------------------------------------
 
-        Paragraph::new(body_text)
-            .centered()
-            .block(block)
-            .render(area, buf);
+/// Rounded block whose border lights up with the component's activity, with
+/// a small status tag in the top-right corner while active.
+/// The activity tag (LOAD/OUT/ACTIVE) is left out when the block, `width`
+/// columns wide, has no room for it next to the title.
+pub fn component_block(title: &str, activity: Activity, width: u16) -> Block<'static> {
+    let color = activity.color();
+    let border = if activity == Activity::Idle {
+        Style::default().fg(C_IDLE)
+    } else {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    };
+    let title_style = if activity == Activity::Idle {
+        Style::default().fg(Color::Gray).bold()
+    } else {
+        Style::default().fg(color).bold()
+    };
+    let mut block = Block::bordered()
+        .border_type(if activity == Activity::Idle { BorderType::Rounded } else { BorderType::Thick })
+        .border_style(border)
+        .title(Line::from(Span::styled(format!(" {title} "), title_style)).left_aligned());
+    let tag = match activity {
+        Activity::Idle => None,
+        Activity::Load => Some(" LOAD "),
+        Activity::Drive => Some(" OUT "),
+        Activity::Misc => Some(" ACTIVE "),
+    };
+    // Title and tag each carry their own padding, plus the two corners.
+    let tag = tag.filter(|t| title.chars().count() + 2 + t.len() + 2 <= width as usize);
+    if let Some(tag) = tag {
+        block = block.title_top(
+            Line::from(Span::styled(tag, Style::default().fg(Color::Black).bg(color).bold())).right_aligned(),
+        );
     }
+    block
 }
 
-impl Widget for &Clock {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" Clock ");
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-        let body_text = Text::from(vec![Line::from(vec![
-            Span::raw("TICK"), // Plain text span
-        ])]);
-
-        Paragraph::new(body_text)
-            .centered()
-            .block(block)
-            .render(area, buf);
-    }
+/// Plain rounded panel used for the non-datapath parts of the screen.
+pub fn panel(title: &str, accent: Color) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_IDLE))
+        .title(Line::from(Span::styled(format!(" {title} "), Style::default().fg(accent).bold())))
 }
 
-impl Widget for &RAM {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" RAM ");
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-        let body_text = Text::from(vec![Line::from(vec![
-            Span::raw(""), // Plain text span
-        ])]);
-
-        Paragraph::new(body_text)
-            .centered()
-            .block(block)
-            .render(area, buf);
-    }
-}
-
-pub fn render_ram_inspector(frame: &mut Frame, ram: &RAM, area: Rect) {
-    let title = Line::from(" RAM Inspector ");
-    let block = Block::bordered()
-        .title(title.centered())
-        .border_set(border::THICK);
-
-    let mut lines = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("ADDRESS|DATA", Style::default().fg(Color::White)),
-    ]));
-    for addr in 0..ram.memory.len() {
-        let addr_color = if addr < (1 << (WORD_SIZE - OPCODE_SIZE)) {
-            if addr == bitvec_to_usize(&ram.mar.borrow().read()) {
-                Color::Red
-            } else {
-                Color::White
-            }
+/// One LED per bit, most significant first, grouped by nibble.
+pub fn leds(bits: &BitVec, on: Color) -> Vec<Span<'static>> {
+    let bin = bits.to_bin_string();
+    let len = bin.len();
+    let mut spans = Vec::with_capacity(len + len / 4);
+    for (i, c) in bin.chars().enumerate() {
+        if i > 0 && (len - i) % 4 == 0 {
+            spans.push(Span::raw(" "));
+        }
+        spans.push(if c == '1' {
+            Span::styled("●", Style::default().fg(on).bold())
         } else {
-            Color::Gray
-        };
-        let data_color = if addr < (1 << (WORD_SIZE - OPCODE_SIZE)) {
-            Color::Yellow
-        } else {
-            Color::Gray
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{:01$b}|", addr, WORD_SIZE), Style::default().fg(addr_color)),
-            Span::styled(ram.memory[addr].to_bin_string(), Style::default().fg(data_color)),
-        ]));
+            Span::styled("○", Style::default().fg(C_IDLE))
+        });
     }
+    spans
+}
 
+/// `0x05 · 5 · 00000101` with each representation in its own color.
+pub fn value_line(value: usize, bits: usize) -> Line<'static> {
+    let hex_digits = bits.div_ceil(4);
+    Line::from(vec![
+        Span::styled(format!("0x{:0w$X}", value, w = hex_digits), Style::default().fg(C_HEX).bold()),
+        Span::styled(" · ", Style::default().fg(C_IDLE)),
+        Span::styled(format!("{value}"), Style::default().fg(Color::White).bold()),
+        Span::styled(" · ", Style::default().fg(C_IDLE)),
+        Span::styled(format!("{:0w$b}", value, w = bits), Style::default().fg(Color::Gray)),
+    ])
+}
+
+/// Render `lines` centered both horizontally and vertically inside `area`.
+pub fn render_centered(frame: &mut Frame, lines: Vec<Line<'static>>, area: Rect) {
+    let height = (lines.len() as u16).min(area.height);
+    let y = area.y + (area.height - height) / 2;
     frame.render_widget(
- Paragraph::new(lines)
-        .wrap(Wrap { trim: true })
-        .block(block),
-        area
+        Paragraph::new(lines).alignment(Alignment::Center),
+        Rect { x: area.x, y, width: area.width, height },
     );
 }
 
-impl Widget for &Bus {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from("W Bus");
-
-        // Create the block with the title centered horizontally
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-        let bindata = self.data.to_bin_string();
-        let decdata = bitvec_to_usize(&self.data);
-        let mut widgetlines = Vec::new();
-        
-        // Add the formatted lines for bus data
-        widgetlines.push(Line::from(vec![Span::styled(
-            format!("0x{:X} | {} | {}", decdata, bindata.clone(), decdata),
-            Style::default().fg(Color::Yellow),
-        )]));
-        widgetlines.push(Line::from(vec![Span::styled(
-            bindata.replace('0', "◯").replace('1', "●"),
-            Style::default().fg(Color::Yellow),
-        )]));
-
-        // Calculate the number of blank lines to add above and below the content
-        let content_height = widgetlines.len() as u16;
-        let blank_lines_top = (area.height - content_height) / 2;
-        let blank_lines_bottom = area.height - content_height - blank_lines_top;
-
-        // Create the lines with blank lines at the top and bottom
-        let mut final_lines = vec![];
-
-        // Add blank lines at the top
-        for _ in 0..blank_lines_top {
-            final_lines.push(Line::from(""));
-        }
-
-        // Add the actual content (the bus data lines)
-        final_lines.extend(widgetlines);
-
-        // Add blank lines at the bottom
-        for _ in 0..blank_lines_bottom {
-            final_lines.push(Line::from(""));
-        }
-
-        // Create the paragraph with the final lines
-        let paragraph = Paragraph::new(final_lines)
-            .block(block);
-
-        // Render the paragraph in the original area
-        paragraph.render(area, buf);
-    }
-}
-
-impl Widget for &Controller {
-    fn render(self, area: Rect, buf: &mut Buffer) {
-        let title = Line::from(" Controller Sequencer ");
-        let block = Block::bordered()
-            .title(title.centered())
-            .border_set(border::THICK);
-
-        // Render the block (bordered title section)
-        Paragraph::new(vec![Line::from("")]) // Empty body text for the block
-            .block(block)
-            .render(area, buf);
-    }
-}
-
-pub fn render_all_links(frame: &mut Frame, control_links: &HashMap<ControlLine, Rc<RefCell<Link>>>, area: Rect) {
-    let controls = control_links.keys().collect::<Vec<_>>();
-    let num_controls = controls.len() as u16;
-
-    // Guard against division by zero
-    if num_controls == 0 {
-        return;
-    }
-
-    // Calculate the percentage for each control
-    let percentage_per_control = 100 / num_controls;
-
-    // Dynamically generate constraints for layout
-    let constraints = (0..num_controls)
-        .map(|_| Constraint::Percentage(percentage_per_control))
-        .collect::<Vec<_>>();
-
-    // Split the available space horizontally for links
-    let link_layout = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .horizontal_margin(2) // Add horizontal margin for centering
-        .split(area);
-
-    // Render each control in its respective layout cell
-    for (i, key) in controls.iter().enumerate() {
-        if let Some(link) = control_links.get(*key) {
-            let link = link.borrow(); // Borrow the Link instance
-            let color = if link.get_state() {
-                Color::Yellow
-            } else {
-                Color::White
-            };
-
-            let body_text = Text::from(vec![
-                Line::from(Span::styled(format!("{}", link.control), Style::default().fg(color))),
-                Line::from(Span::styled("|", Style::default().fg(color))),
-            ]);
-
-            // Render the paragraph inside the layout cell
-            frame.render_widget(
-                Paragraph::new(body_text).alignment(Alignment::Center), // Center the text within the widget
-                link_layout[i],
-            );
-        }
-    }
-}
-
-pub fn render_h_link(frame: &mut Frame, link: &Link, left: bool, area: Rect) {
-    let display_text = if left {
-        format!("{}🭹", link.control)
+/// A control line drawn as a small badge, filled when asserted.
+pub fn badge(line: &ControlLine, active: bool) -> Span<'static> {
+    let text = format!(" {line} ");
+    if active {
+        Span::styled(text, Style::default().fg(Color::Black).bg(line_kind(line).color()).bold())
     } else {
-        format!("🭹{}", link.control)
-    };
-
-    // Determine text color based on `link.get_state()`
-    let text_color = if link.get_state() {
-        Color::Yellow
-    } else {
-        Color::White
-    };
-
-    // Create the styled text
-    let body_text = Text::from(vec![Line::from(vec![
-        Span::styled(display_text, Style::default().fg(text_color)),
-    ])]);
-
-    // Determine alignment based on the `left` flag
-    let alignment = if left {
-        Alignment::Right
-    } else {
-        Alignment::Left
-    };
-
-    let centered_area = Rect {
-        x: area.x,
-        y: area.y + (area.height.saturating_sub(1) / 2), // Center vertically
-        width: area.width,
-        height: 1, // Only one line of height for the text
-    };
-
-    // Render the paragraph
-    frame.render_widget(
-        Paragraph::new(body_text).alignment(alignment),
-        centered_area,
-    );
+        Span::styled(text, Style::default().fg(Color::Gray).bg(Color::Indexed(236)))
+    }
 }
 
-pub enum BusConnection {
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+
+/// Which side of the component the control-line pins sit on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
     Left,
     Right,
-    Both
 }
 
-pub fn render_bus_connection(frame: &mut Frame, connection: BusConnection, state: bool, area: Rect) {
-    // Ensure at least 1 line in the center
-    let center_y = area.height / 2; // Single center line
-
-    // Determine the pattern based on connection type
-    let pattern = match connection {
-        BusConnection::Left => format!("🭮{}", "█".repeat((area.width - 1) as usize)),
-        BusConnection::Right => format!("{}🭬", "█".repeat((area.width - 1) as usize)),
-        BusConnection::Both => format!("🭮{}🭬", "█".repeat((area.width - 2) as usize)),
-    };
-
-    // Generate the lines with only the center row rendered
-    let lines: Vec<Line> = (0..area.height)
-        .map(|i| {
-            if i == center_y {
-                // Check the state and apply yellow color if state is true
-                let style = if state {
-                    Style::default().fg(Color::Yellow) // Yellow color
-                } else {
-                    Style::default() // Default style (no color change)
-                };
-
-                // Draw the pattern at the center with the determined style
-                Line::from(Span::styled(&pattern, style))
-            } else {
-                // Empty row for all other lines
-                Line::from("")
-            }
-        })
-        .collect();
-
-    // Create the text and render the widget
-    let text = Text::from(lines);
-    frame.render_widget(Paragraph::new(text), area);
-}
-
-pub enum ICConnection {
-    Up,
-    Down,
-    Both
-}
-
-pub fn render_ic_connection(frame: &mut Frame, connection: ICConnection, state: bool, area: Rect) {
-    // Define the layout constraints (20% left, 70% center, 10% right)
-    let constraints = vec![
-        Constraint::Percentage(20), // 20% for the left margin
-        Constraint::Percentage(70), // 70% for the main content area
-        Constraint::Percentage(10), // 10% for the right margin
-    ];
-
-    // Split the area based on the constraints
-    let layout = Layout::default()
-        .direction(Direction::Horizontal) // Horizontal layout (left to right)
-        .constraints(constraints)         // Apply the defined constraints
-        .split(area);                     // Split the given area
-
-    // Determine the pattern based on connection type
-    let pattern = match connection {
-        ICConnection::Up => vec!["██", "██"],
-        ICConnection::Down => vec!["██", "██"],
-        ICConnection::Both => vec!["██", "██"],
-    };
-
-    // Choose the color based on the state
-    let color = if state {
-        Color::Yellow
+/// A control-line pin (` MI ─`) next to a component.
+pub fn render_pin(frame: &mut Frame, line: &ControlLine, active: bool, side: Side, area: Rect) {
+    let color = if active { line_kind(line).color() } else { C_IDLE };
+    let wire = Span::styled(if active { "━" } else { "─" }, Style::default().fg(color));
+    let label = if active {
+        Span::styled(format!("{:^4}", line.to_string()), Style::default().fg(Color::Black).bg(color).bold())
     } else {
-        Color::Gray
+        Span::styled(format!("{:^4}", line.to_string()), Style::default().fg(Color::Gray))
     };
+    let (spans, alignment) = match side {
+        Side::Left => (vec![label, wire], Alignment::Right),
+        Side::Right => (vec![wire, label], Alignment::Left),
+    };
+    frame.render_widget(Paragraph::new(Line::from(spans)).alignment(alignment), area);
+}
 
-    // Convert the pattern into styled lines
-    let lines: Vec<Line> = pattern
-        .into_iter()
-        .map(|symbol| Line::from(Span::styled(symbol, Style::default().fg(color))))
-        .collect();
+/// Stack the pins of a component vertically, evenly spread over `area`.
+pub fn render_pins(frame: &mut Frame, pins: &[(ControlLine, bool)], side: Side, area: Rect) {
+    if pins.is_empty() || area.height == 0 {
+        return;
+    }
+    let n = pins.len() as u16;
+    // Keep pins off the component's border rows when there is room.
+    let area = if area.height >= n + 2 {
+        Rect { y: area.y + 1, height: area.height - 2, ..area }
+    } else {
+        area
+    };
+    let slot = area.height / n;
+    for (i, (line, active)) in pins.iter().enumerate() {
+        let y = area.y + slot * i as u16 + slot.saturating_sub(1) / 2;
+        render_pin(frame, line, *active, side, Rect { x: area.x, y, width: area.width, height: 1 });
+    }
+}
 
-    // Create the text and render the widget in the 70% area
-    let text = Text::from(lines);
-    frame.render_widget(Paragraph::new(text).alignment(Alignment::Center), layout[1]); // layout[1] corresponds to the 70% area
+/// Horizontal data path between a component and the bus. The arrow shows the
+/// direction data flows: into the component on load, onto the bus on drive.
+/// `bus_side` tells on which side of `area` the bus is.
+pub fn render_bus_link(frame: &mut Frame, activity: Activity, bus_side: Side, area: Rect) {
+    if area.width < 2 || area.height == 0 {
+        return;
+    }
+    let w = area.width as usize;
+    let towards_bus = activity == Activity::Drive;
+    let text = match activity {
+        Activity::Load | Activity::Drive => {
+            let body = "━".repeat(w - 1);
+            // Arrow points right when data flows right.
+            let flows_right = (bus_side == Side::Right) == towards_bus;
+            if flows_right { format!("{body}▶") } else { format!("◀{body}") }
+        }
+        _ => "─".repeat(w),
+    };
+    let style = Style::default().fg(activity.color()).bold();
+    let y = area.y + area.height.saturating_sub(1) / 2;
+    frame.render_widget(Paragraph::new(Span::styled(text, style)), Rect { x: area.x, y, width: area.width, height: 1 });
+}
+
+// ---------------------------------------------------------------------------
+// Composite widgets
+// ---------------------------------------------------------------------------
+
+/// Draw a square wave of the recent clock phases (oldest first), two rows tall.
+pub fn clock_wave(history: &[bool], width: usize) -> [Line<'static>; 2] {
+    let samples: Vec<bool> = history.iter().rev().take(width / 2).rev().copied().collect();
+    let mut top = String::new();
+    let mut bottom = String::new();
+    let mut prev = samples.first().copied().unwrap_or(false);
+    for &v in &samples {
+        if v != prev {
+            top.push(if v { '┌' } else { '┐' });
+            bottom.push(if v { '┘' } else { '└' });
+        } else {
+            top.push(if v { '─' } else { ' ' });
+            bottom.push(if v { ' ' } else { '─' });
+        }
+        top.push(if v { '─' } else { ' ' });
+        bottom.push(if v { ' ' } else { '─' });
+        prev = v;
+    }
+    let style = Style::default().fg(C_MISC);
+    [Line::styled(top, style), Line::styled(bottom, style)]
+}
+
+/// Classic three-row seven-segment rendering of a decimal number.
+pub fn seven_segment(value: usize, digits: usize, color: Color) -> Vec<Line<'static>> {
+    const SEG: [[&str; 3]; 10] = [
+        [" ▁ ", "┃ ┃", "┃▁┃"],
+        ["   ", "  ┃", "  ┃"],
+        [" ▁ ", " ▁┃", "┃▁ "],
+        [" ▁ ", " ▁┃", " ▁┃"],
+        ["   ", "┃▁┃", "  ┃"],
+        [" ▁ ", "┃▁ ", " ▁┃"],
+        [" ▁ ", "┃▁ ", "┃▁┃"],
+        [" ▁ ", "  ┃", "  ┃"],
+        [" ▁ ", "┃▁┃", "┃▁┃"],
+        [" ▁ ", "┃▁┃", " ▁┃"],
+    ];
+    let text = format!("{:>w$}", value, w = digits);
+    (0..3)
+        .map(|row| {
+            let spans: Vec<Span> = text
+                .chars()
+                .map(|c| match c.to_digit(10) {
+                    Some(d) => Span::styled(format!("{} ", SEG[d as usize][row]), Style::default().fg(color).bold()),
+                    None => Span::styled("    ", Style::default()),
+                })
+                .collect();
+            Line::from(spans)
+        })
+        .collect()
 }

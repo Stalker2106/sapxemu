@@ -55,32 +55,6 @@ pub fn increment_bitset(bitvec: &mut BitVec) {
     }
 }
 
-pub fn reverse_bits_in_byte(byte: u8) -> u8 {
-    let mut reversed = 0u8;
-    for i in 0..8 {
-        if byte & (1 << i) != 0 {
-            reversed |= 1 << (7 - i); // Reverse bit position
-        }
-    }
-    reversed
-}
-
-pub fn convert_ramdump_to_bitvec(ramdump: &Vec<u8>) -> BitVec {
-    let mut bitvec = BitVec::new();
-
-    // Iterate through each byte in the ramdump and reverse its bits
-    for byte in ramdump {
-        let reversed_byte = reverse_bits_in_byte(*byte);
-        
-        // Now, push each bit of the reversed byte into the BitVec
-        for i in 0..8 {
-            bitvec.push((reversed_byte & (1 << (7 - i))) != 0);
-        }
-    }
-
-    bitvec
-}
-
 pub trait BinaryDisplay {
     fn to_bin_string(&self) -> String;
 }

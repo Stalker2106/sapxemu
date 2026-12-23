@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use bit_vec::BitVec;
 
-use crate::{bus::Bus, control::control::ControlLine, link::Link, memory::register::RWRegister};
+use crate::{clock::ClockDriven, components::{bus::Bus, register::{RORegister, RWRegister}}, control::control::ControlLine, link::Link};
 
 fn sum_bitvecs(a: &BitVec, b: &BitVec) -> BitVec {
     let mut result = BitVec::new();
@@ -26,15 +26,26 @@ fn sum_bitvecs(a: &BitVec, b: &BitVec) -> BitVec {
     result
 }
 
+/// Two's complement subtraction `a - b`, truncated to the width of `a`.
+fn sub_bitvecs(a: &BitVec, b: &BitVec) -> BitVec {
+    let mut not_b = b.clone();
+    not_b.negate();
+    let mut one = BitVec::from_elem(a.len(), false);
+    one.set(0, true);
+    let mut result = sum_bitvecs(&sum_bitvecs(a, &not_b), &one);
+    result.truncate(a.len());
+    result
+}
+
 pub struct ALU {
     control_links: HashMap<ControlLine, Rc<RefCell<Link>>>,
     bus: Rc<RefCell<Bus>>,
     reg_a: Rc<RefCell<RWRegister>>,
-    reg_b: Rc<RefCell<RWRegister>>,
+    reg_b: Rc<RefCell<RORegister>>,
 }
 
 impl ALU {
-    pub fn new(control_links: HashMap<ControlLine, Rc<RefCell<Link>>>, bus: Rc<RefCell<Bus>>, reg_a: Rc<RefCell<RWRegister>>, reg_b: Rc<RefCell<RWRegister>>) -> Self {
+    pub fn new(control_links: HashMap<ControlLine, Rc<RefCell<Link>>>, bus: Rc<RefCell<Bus>>, reg_a: Rc<RefCell<RWRegister>>, reg_b: Rc<RefCell<RORegister>>) -> Self {
         Self {
             control_links,
             bus,
@@ -48,7 +59,20 @@ impl ALU {
     }
 
     pub fn sub(&self) {
-        self.bus.borrow_mut().write(&sum_bitvecs(&self.reg_a.borrow().read(), &self.reg_b.borrow().read()));
+        self.bus.borrow_mut().write(&sub_bitvecs(&self.reg_a.borrow().read(), &self.reg_b.borrow().read()));
+    }
+}
+
+impl ClockDriven for ALU {
+    /// The ALU is combinational: it only drives the bus with A ± B.
+    fn drive_bus(&mut self) {
+        if self.control_links[&ControlLine::EO].borrow().get_state() {
+            if self.control_links[&ControlLine::SU].borrow().get_state() {
+                self.sub();
+            } else {
+                self.add();
+            }
+        }
     }
 }
 

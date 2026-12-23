@@ -1,24 +1,43 @@
-use std::{cell::RefCell, collections::HashMap, io::Error, process::exit, rc::Rc};
+use std::{io::Error, time::Duration};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 
-use crate::{control::control::ControlLine, display::renderer::Renderer, link::Link};
+/// What the user asked the emulator to do.
+pub enum Action {
+    Quit,
+    ToggleClock,
+    Step,
+    StepBack,
+    Faster,
+    Slower,
+    Reset,
+    /// Show sidebar tab `n` (0 = RAM, 1 = microcode).
+    Tab(usize),
+    NextTab,
+    Redraw,
+}
 
-
-pub fn handle_keyboard(renderer: &Rc<RefCell<Renderer>>, all_control_links: &HashMap<ControlLine, Rc<RefCell<Link>>>) -> Result<(), Error> {
-    if event::poll(std::time::Duration::from_secs(1))? {
-        if let Event::Key(KeyEvent { code, .. }) = event::read()? {
-            match code {
-                KeyCode::Esc => {
-                    renderer.borrow_mut().stop();
-                    std::process::exit(1);
-                }
-                _ => {
-                    println!("Key pressed: {:?}", code);
-                    return Ok(());
-                }
-            }
-        }
+/// Wait up to `timeout` for a key press and map it to an action.
+pub fn handle_keyboard(timeout: Duration) -> Result<Option<Action>, Error> {
+    if !event::poll(timeout)? {
+        return Ok(None);
     }
-    Ok(())
+    let action = match event::read()? {
+        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => Some(Action::Quit),
+            KeyCode::Char(' ') => Some(Action::ToggleClock),
+            KeyCode::Right | KeyCode::Char('s') | KeyCode::Enter => Some(Action::Step),
+            KeyCode::Left => Some(Action::StepBack),
+            KeyCode::Up | KeyCode::Char('+') => Some(Action::Faster),
+            KeyCode::Down | KeyCode::Char('-') => Some(Action::Slower),
+            KeyCode::Char('r') => Some(Action::Reset),
+            KeyCode::F(1) => Some(Action::Tab(0)),
+            KeyCode::F(2) => Some(Action::Tab(1)),
+            KeyCode::Tab => Some(Action::NextTab),
+            _ => None,
+        },
+        Event::Resize(..) => Some(Action::Redraw),
+        _ => None,
+    };
+    Ok(action)
 }

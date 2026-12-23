@@ -1,72 +1,81 @@
 use std::{cell::RefCell, rc::Rc};
 
-use crate::{control::control::ControlLine, control::decoder::Decoder, memory::register::RWRegister};
+use crate::{
+    bitvecutils::bitvec_to_usize,
+    config::{MICROCODE_STEPS, MICROCODE_STEP_BITS},
+    control::{
+        control::{decode_control_word, ControlLine},
+        decoder::Decoder,
+    },
+    components::{memory::Memory, register::RWRegister},
+};
 
+use crate::components::counter::Counter;
 
-// Sequencer
+/// Number of fetch micro-steps at the start of every instruction (T0-T2).
+/// Only used to label steps in the UI: the microcode ROM is what actually runs.
+pub const FETCH_STEPS: usize = 3;
+
+/// Microcode ROM addressing.
+///
+/// The ROM is a plain `Memory` whose address lines are wired to the opcode in
+/// the IR and to the step counter (a [`Counter`]): `address = opcode << 3 | step`.
+/// Each word is a control word, one bit per control line. An all-zero word
+/// ends the instruction and sends the step counter back to T0.
 pub struct Sequencer {
-    fetch_microcode: Vec<Vec<ControlLine>>,
-    instruction_microcode: Vec<Vec<ControlLine>>,
-    microcode_step: u8,
-    decoder: Decoder
+    microcode: Rc<Memory>,
+    ir: Rc<RefCell<RWRegister>>,
+    step_counter: Rc<RefCell<Counter>>,
+    decoder: Decoder,
 }
 
 impl Sequencer {
-    pub fn new() -> Self {
-        Self {
-            fetch_microcode: vec![
-                vec![ControlLine::CO, ControlLine::MI],
-                vec![ControlLine::RO, ControlLine::II],
-                vec![ControlLine::CE],
-            ],
-            instruction_microcode: Vec::new(),
-            microcode_step: 0,
-            decoder: Decoder::new()
-        }
+    pub fn new(microcode: Rc<Memory>, ir: Rc<RefCell<RWRegister>>, step_counter: Rc<RefCell<Counter>>) -> Self {
+        Self { microcode, ir, step_counter, decoder: Decoder::new() }
+    }
+
+    /// Opcode currently in the IR, i.e. the ROM row being executed.
+    pub fn opcode(&self) -> usize {
+        bitvec_to_usize(&self.ir.borrow().read())
+    }
+
+    fn rom_address(&self, step: usize) -> usize {
+        self.opcode() << MICROCODE_STEP_BITS | step
+    }
+
+    fn step_is_empty(&self, step: usize) -> bool {
+        self.microcode[self.rom_address(step)].none()
+    }
+
+    pub fn current_step(&self) -> usize {
+        self.step_counter.borrow().value()
+    }
+
+    /// All micro-steps of the instruction currently in the IR, fetch included.
+    pub fn instruction_steps(&self) -> Vec<Vec<ControlLine>> {
+        (0..MICROCODE_STEPS)
+            .take_while(|&step| !self.step_is_empty(step))
+            .map(|step| decode_control_word(&self.microcode[self.rom_address(step)]))
+            .collect()
+    }
+
+    pub fn decoder(&self) -> &Decoder {
+        &self.decoder
     }
 
     pub fn get_current_step_controls(&self) -> Vec<ControlLine> {
-        if self.microcode_step < self.fetch_microcode.len() as u8 {
-            return self.fetch_microcode[self.microcode_step as usize].clone();
-        } else {
-            let rstep = self.microcode_step as usize - self.fetch_microcode.len();
-            if rstep < self.instruction_microcode.len() {
-                return self.instruction_microcode[rstep].clone();
-            }
-        }
-        return vec![]
+        decode_control_word(&self.microcode.read(self.rom_address(self.current_step())))
     }
 
-    pub fn get_prev_step_controls(&self) -> Vec<ControlLine> {
-        if self.microcode_step > 0 {
-            let prev_step = self.microcode_step - 1;
-            if prev_step < self.fetch_microcode.len() as u8 {
-                return self.fetch_microcode[prev_step as usize].clone();
-            } else {
-                let rstep = prev_step as usize - self.fetch_microcode.len();
-                if rstep < self.instruction_microcode.len() {
-                    return self.instruction_microcode[rstep].clone();
-                }
-            }
+    /// Advance the step counter; an empty control word (or the last step)
+    /// ends the instruction and resets the counter to T0.
+    pub fn increment_step(&mut self) {
+        let next = self.current_step() + 1;
+        let mut counter = self.step_counter.borrow_mut();
+        if next >= MICROCODE_STEPS || self.step_is_empty(next) {
+            counter.clear();
         } else {
-            if self.instruction_microcode.len() > 0 {
-                return self.instruction_microcode[self.instruction_microcode.len()-1].clone();
-            } else {
-                return self.fetch_microcode[self.fetch_microcode.len()-1].clone();
-            }
-        }
-        return vec![]
-    }
-
-    pub fn increment_step(&mut self, ir: &Rc<RefCell<RWRegister>>) {
-        self.microcode_step += 1;
-        // Handle instruction decoding when fetch is over
-        if self.microcode_step == self.fetch_microcode.len() as u8 {
-            self.instruction_microcode = self.decoder.decode_instruction(ir.borrow().read());
-        }
-        // Handle cycle end
-        if self.microcode_step as usize >= (self.fetch_microcode.len() + self.instruction_microcode.len()) {
-            self.microcode_step = 0;
+            counter.clock(None, true);
         }
     }
 }

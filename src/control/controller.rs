@@ -1,10 +1,12 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
-use crate::{clock::ClockDriven, control::{control::ControlLine, sequencer::Sequencer}, display::renderer, link::Link};
+use crate::{control::{control::ControlLine, sequencer::Sequencer}, link::Link};
 
 // Controller
 pub struct Controller {
     sequencer: Rc<RefCell<Sequencer>>,
+    /// Lines raised by the current control word.
+    active: Vec<ControlLine>,
     // Links
     pub control_links: HashMap<ControlLine, Rc<RefCell<Link>>>
 }
@@ -19,6 +21,7 @@ impl Controller {
         }
         Self {
             sequencer,
+            active: Vec::new(),
             control_links
         }
     }
@@ -29,17 +32,17 @@ impl Controller {
         }
     }
 
-    pub fn on_clock_low(&mut self) {
-        // drive all current signals low
+    /// Put the ROM word for the current opcode and step on the control lines.
+    ///
+    /// Called at power-on and after every falling edge (when the step counter
+    /// moves), like the EEPROM outputs settling during the low half of the
+    /// clock: the lines are stable before the next rising edge and stay up
+    /// until the next falling edge.
+    pub fn apply_control_word(&mut self) {
+        let previous = std::mem::take(&mut self.active);
+        self.drive_step_controls(previous, false);
         let step_controls = self.sequencer.borrow().get_current_step_controls();
-        self.drive_step_controls(step_controls, false);
-    }
-}
-
-impl ClockDriven for Controller {
-    fn on_clock_high(&mut self) {
-        // Run current step
-        let step_controls = self.sequencer.borrow().get_current_step_controls();
+        self.active = step_controls.clone();
         self.drive_step_controls(step_controls, true);
     }
 }
