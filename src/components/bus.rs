@@ -4,7 +4,6 @@ use crate::{bitvecutils::get_bitvec_subset, config::WORD_SIZE};
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum BusSelector {
-    HSB,
     LSB
 }
 
@@ -22,8 +21,7 @@ impl Bus {
 
     pub fn read_part(&self, count: usize, selector: BusSelector) -> BitVec {
         let position = match selector {
-            BusSelector::LSB => 0, // Starting from the beginning for HSB
-            BusSelector::HSB => self.data.len() - count, // Starting from the end for LSB
+            BusSelector::LSB => 0,
         };
         // Create and return the subset
         get_bitvec_subset(&self.data, position, count)

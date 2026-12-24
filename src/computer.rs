@@ -10,6 +10,7 @@ use crate::link::Link;
 use crate::components::memory::{Memory, RAM};
 use crate::components::pc::ProgramCounter;
 use crate::components::register::{RORegister, RWRegister};
+use crate::components::ir::InstructionRegister;
 use crate::control::sequencer::Sequencer;
 use crate::components::counter::Counter;
 
@@ -41,7 +42,7 @@ pub struct Computer {
     pub ram: RAM,
     /// Microcode ROM, read by the sequencer.
     pub microcode: Rc<Memory>,
-    pub ir: Rc<RefCell<RWRegister>>,
+    pub ir: Rc<RefCell<InstructionRegister>>,
     pub reg_out: RORegister,
     /// Micro-step counter on the inverted clock; its outputs are the low
     /// address bits of the microcode ROM.
@@ -172,16 +173,8 @@ impl Computer {
     fn init_instruction_register(
         control_links: HashMap<ControlLine, Rc<RefCell<Link>>>,
         bus: Rc<RefCell<Bus>>,
-    ) -> Rc<RefCell<RWRegister>> {
-        Rc::new(RefCell::new(RWRegister::new(
-            "Instruction Reg.".to_string(),
-            OPCODE_SIZE,
-            bus,
-            BusSelector::HSB,
-            ControlLine::II,
-            ControlLine::IO,
-            control_links,
-        )))
+    ) -> Rc<RefCell<InstructionRegister>> {
+        Rc::new(RefCell::new(InstructionRegister::new(control_links, bus)))
     }
 
     fn init_output_register(

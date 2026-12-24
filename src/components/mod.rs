@@ -3,6 +3,7 @@
 pub mod alu;
 pub mod bus;
 pub mod counter;
+pub mod ir;
 pub mod memory;
 pub mod pc;
 pub mod register;

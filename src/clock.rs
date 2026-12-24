@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 /// Selectable clock frequencies, in Hz.
-const FREQUENCIES: &[f64] = &[0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
+pub const FREQUENCIES: &[f64] = &[0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0];
 
 /// Software clock driven from the main loop. Each `tick` that is due toggles
 /// the clock phase; it can be paused, single-stepped and sped up or down.
@@ -23,6 +23,14 @@ impl Clock {
 
     pub fn frequency(&self) -> f64 {
         FREQUENCIES[self.freq_index]
+    }
+
+    pub fn freq_index(&self) -> usize {
+        self.freq_index
+    }
+
+    pub fn set_freq_index(&mut self, index: usize) {
+        self.freq_index = index.min(FREQUENCIES.len() - 1);
     }
 
     pub fn is_running(&self) -> bool {
@@ -66,22 +74,20 @@ impl Clock {
         self.high
     }
 
-    /// If running and an edge is due, toggle the phase and return it.
+    /// If running and an edge is due, toggle the phase and return it. Call
+    /// it in a loop: at high frequencies several edges fall due per frame.
     pub fn tick(&mut self) -> Option<bool> {
-        if self.running && Instant::now() >= self.next_edge {
-            Some(self.step())
-        } else {
-            None
+        let now = Instant::now();
+        if !self.running || now < self.next_edge {
+            return None;
         }
-    }
-
-    /// How long the main loop may wait for input before the next edge is due.
-    pub fn time_to_next_edge(&self) -> Duration {
-        if self.running {
-            self.next_edge.saturating_duration_since(Instant::now())
-        } else {
-            Duration::from_millis(250)
+        self.high = !self.high;
+        self.next_edge += self.half_period();
+        // After a stall (window dragged, machine asleep) don't try to catch up.
+        if now.duration_since(self.next_edge) > Duration::from_millis(250) {
+            self.next_edge = now + self.half_period();
         }
+        Some(self.high)
     }
 }
 

@@ -54,18 +54,3 @@ pub fn increment_bitset(bitvec: &mut BitVec) {
         *bitvec = BitVec::from_elem(bitvec.len(), false);
     }
 }
-
-pub trait BinaryDisplay {
-    fn to_bin_string(&self) -> String;
-}
-
-
-impl BinaryDisplay for BitVec {
-    fn to_bin_string(&self) -> String {
-        // Collect all bits into a string representation in correct order
-        self.iter()
-            .rev() // Reverse the order of bits before mapping
-            .map(|bit| if bit { '1' } else { '0' })
-            .collect()
-    }
-}

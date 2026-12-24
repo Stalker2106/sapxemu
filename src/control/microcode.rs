@@ -8,7 +8,7 @@
 //! ```
 
 use crate::{
-    config::{CONTROL_WORD_SIZE, MICROCODE_SIZE, MICROCODE_STEPS, MICROCODE_STEP_BITS, OPCODE_SIZE},
+    config::{CONTROL_WORD_SIZE, MICROCODE_SIZE, MICROCODE_STEP_BITS, OPCODE_SIZE, STEPS_PER_INSTRUCTION},
     control::{
         control::{encode_control_word, ControlLine::{self, *}},
         decoder::OpCode,
@@ -16,20 +16,19 @@ use crate::{
     components::memory::Memory,
 };
 
-/// Fetch cycle, shared by every opcode (T0-T2).
+/// Fetch cycle, shared by every opcode (T0-T1), as in Ben Eater's design.
 pub const FETCH: &[&[ControlLine]] = &[
-    &[CO, MI], // PC -> MAR
-    &[RO, II], // RAM[MAR] -> IR
-    &[CE],     // PC++
+    &[CO, MI],     // PC -> MAR
+    &[RO, II, CE], // RAM[MAR] -> IR, PC++
 ];
 
-/// Execute steps of each instruction (T3 onwards).
+/// Execute steps of each instruction (T2-T4). Unused steps stay empty.
 fn execute(opcode: OpCode) -> &'static [&'static [ControlLine]] {
     match opcode {
         OpCode::NOP => &[],
-        OpCode::LDA => &[&[MI], &[RO, AI]],
-        OpCode::ADD => &[&[MI], &[RO, BI], &[EO, AI]],
-        OpCode::SUB => &[&[MI], &[RO, BI], &[EO, SU, AI]],
+        OpCode::LDA => &[&[IO, MI], &[RO, AI]],
+        OpCode::ADD => &[&[IO, MI], &[RO, BI], &[EO, AI]],
+        OpCode::SUB => &[&[IO, MI], &[RO, BI], &[EO, SU, AI]],
         OpCode::MUL => &[],
         OpCode::OUT => &[&[AO, OI]],
         OpCode::HLT => &[&[HLT]],
@@ -44,7 +43,7 @@ pub fn build_rom() -> Memory {
         // the ROM with whatever opcode is in the IR.
         let exec = OpCode::from_value(opcode).map(execute).unwrap_or(&[]);
         let steps: Vec<&[ControlLine]> = FETCH.iter().chain(exec.iter()).copied().collect();
-        assert!(steps.len() <= MICROCODE_STEPS, "opcode {opcode:#X} has more than {MICROCODE_STEPS} micro-steps");
+        assert!(steps.len() <= STEPS_PER_INSTRUCTION, "opcode {opcode:#X} has more than {STEPS_PER_INSTRUCTION} micro-steps");
         for (step, lines) in steps.iter().enumerate() {
             rom.write_value(opcode << MICROCODE_STEP_BITS | step, encode_control_word(lines));
         }
